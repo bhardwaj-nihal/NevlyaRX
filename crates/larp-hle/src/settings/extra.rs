@@ -1,0 +1,790 @@
+//! The new look's rows for what the layer reads at its start from
+//! elsewhere than the settings file: the start options kept in the menu's
+//! own file (read by `larp run` before the title starts, the environment
+//! and the command line going first), the mouse and camera lines of
+//! `controls.ini` (read by `crate::modules::gameinput`), and NVIDIA's
+//! shader heap (read at the start, set by `larp nv-profile` as
+//! Administrator).
+
+use std::sync::Mutex;
+
+use super::State;
+use super::file::inline_comment;
+use super::menu;
+use crate::modules::gameinput::mouse;
+use crate::modules::lifecycle::NotRestarted;
+
+/// Where a start option is kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Store {
+    /// The menu's own file, by its key.
+    Menu,
+    /// `controls.ini`, by its key.
+    Controls,
+}
+
+/// A row the layer takes at its next start.
+pub(super) struct Start {
+    pub(super) key: &'static str,
+    pub(super) store: Store,
+    /// Its values as kept and the message key of each one's name (or the
+    /// name itself when it has no key); the first is the default.
+    pub(super) values: &'static [(&'static str, &'static str)],
+    /// The variable or option of the command line that goes first.
+    pub(super) first: Option<&'static str>,
+}
+
+const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+
+/// Whether the menu offers `value` of the option `key` on a card of `dedicated_mb` MB of its own
+/// memory (0: not known). A streaming budget under 2500 MB only on one of less than 5 GB: on
+/// others the game's loads are refused for so long with it that models and menus are missing.
+/// (The launcher offers no less either.)
+fn offers(key: &str, value: &str, dedicated_mb: u64) -> bool {
+    key != "stream_budget" || (1..5 * 1024).contains(&dedicated_mb) || value.parse::<u64>().map_or(true, |mb| mb >= 2500)
+}
+
+/// The values the menu lists for a start option on this card, as indices into its `values`: those
+/// it [`offers`], and the one kept now.
+pub(super) fn listed(s: &State, i: usize) -> Vec<usize> {
+    let (o, now, card) = (&STARTS[i], current(s, i), larp_gpu::card_memory_mb());
+    (0..o.values.len()).filter(|&j| j == now || offers(o.key, o.values[j].0, card)).collect()
+}
+
+/// The separate queue for frame generation, which is told of as it is turned on.
+pub(super) const FG_QUEUE: &str = "fg_present_queue";
+
+/// Every start option, by its key in `LAYOUT` (`+key`).
+pub(super) const STARTS: &[Start] = &[
+    Start {
+        key: "vehicle_auto_center",
+        store: Store::Controls,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_VEHICLE_AUTO_CENTER"),
+    },
+    Start {
+        key: "sensitivity",
+        store: Store::Controls,
+        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
+        first: Some("LARP_MOUSE_SENS"),
+    },
+    Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
+    Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
+    Start {
+        key: "controls",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
+        first: Some("LARP_CONTROLS"),
+    },
+    Start {
+        key: "prompts",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
+        first: Some("LARP_PROMPTS"),
+    },
+    Start {
+        key: "ds_triggers",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_TRIGGERS"),
+    },
+    Start { key: MFG_UNLOCKER, store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    // The graphics card's own queue for the pictures of frame generation (`larp_gpu`'s
+    // `presentqueue`): off, as the card was lost with it on some PCs.
+    Start { key: FG_QUEUE, store: Store::Menu, values: OFF_ON, first: Some("LARP_FG_PRESENT_QUEUE") },
+    Start {
+        key: "perf_overlay",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("compact", "look.perf.compact"), ("1", "look.perf.medium")],
+        first: Some("LARP_PERF_OVERLAY"),
+    },
+    Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
+    Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
+    // Off: tear lines where there were none are for the player to choose (`larp_gpu`'s `tearing`).
+    Start { key: "tearing", store: Store::Menu, values: OFF_ON, first: Some("LARP_TEARING") },
+    Start {
+        key: "stream_budget",
+        store: Store::Menu,
+        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("2500", "2500 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        first: Some("--stream-budget"),
+    },
+    Start {
+        key: "card_budget",
+        store: Store::Menu,
+        values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
+        first: Some("--card-budget"),
+    },
+];
+
+/// NVIDIA's MFG Unlocker: nothing for another maker's card.
+pub(super) const MFG_UNLOCKER: &str = "mfg_unlocker";
+
+/// Whether the game runs on an NVIDIA card (asked of Windows once).
+#[cfg(not(test))]
+pub(super) fn nvidia() -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(larp_gpu::nvidia_card)
+}
+
+#[cfg(test)]
+thread_local!(pub(super) static NVIDIA: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+#[cfg(test)]
+pub(super) fn nvidia() -> bool {
+    NVIDIA.get()
+}
+
+pub(super) fn start(key: &str) -> Option<usize> {
+    STARTS.iter().position(|s| s.key == key)
+}
+
+/// A value's name as shown.
+pub(super) fn name(text: &'static str) -> &'static str {
+    larp_core::i18n::lookup(text).unwrap_or(text)
+}
+
+fn controls_value(key: &str) -> Option<String> {
+    controls_value_at(&mouse::controls_path(), key)
+}
+
+/// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
+/// it (UTF-16 or a code page too).
+fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
+    controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
+}
+
+/// `key`'s value in a `controls.ini` text as the game reads it
+/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
+/// byte order mark skipped.
+fn controls_value_in(text: &str, key: &str) -> Option<String> {
+    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
+}
+
+/// `key = to` in `controls.ini`, its other lines kept.
+fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
+    set_controls_value_at(&mouse::controls_path(), key, to)?;
+    mouse::line_written(key, to);
+    Ok(())
+}
+
+/// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
+/// (UTF-16 or a code page too). A file that is there but cannot be read is
+/// left as it is: written from nothing, it would lose every other line.
+fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
+    let text = match std::fs::read(path) {
+        Ok(bytes) => crate::modules::gameinput::mouse::decode_controls(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), %e, "controls.ini not read, so not written");
+            return Err(e);
+        }
+    };
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
+            // (A byte order mark before the first key is kept, not taken as part of it.)
+            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
+                found = true;
+                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
+                match inline_comment(l) {
+                    Some(comment) => format!("{bom}{key} = {to} {comment}"),
+                    None => format!("{bom}{key} = {to}"),
+                }
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    if !found {
+        out.push(format!("{key} = {to}"));
+    }
+    std::fs::write(path, out.join("\r\n") + "\r\n")
+}
+
+/// A start option's text as kept. Of `controls.ini`, whose lines go before
+/// the variables: its line, by either name of the sensitivity, else the variable.
+fn kept(s: &State, i: usize) -> Option<String> {
+    let o = &STARTS[i];
+    match o.store {
+        Store::Menu => menu::value(s, o.key),
+        Store::Controls => controls_value(o.key)
+            .or_else(|| (o.key == "sensitivity").then(|| controls_value("mouse_sensitivity")).flatten())
+            .or_else(|| o.first.and_then(|var| std::env::var(var).ok()).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())),
+    }
+}
+
+/// Whether `kept` is the value `v`: `1.00`, as the menu's other rows write it, is `1`.
+fn is_value(v: &str, kept: &str) -> bool {
+    v == kept || v.parse::<f64>().is_ok_and(|v| kept.parse::<f64>() == Ok(v))
+}
+
+/// Whether a start option is at its default.
+pub(super) fn is_default(s: &State, i: usize) -> bool {
+    current(s, i) == 0 && unlisted(s, i).is_none()
+}
+
+/// The index of a start option's value as kept (0, the default, when not kept).
+pub(super) fn current(s: &State, i: usize) -> usize {
+    kept(s, i).and_then(|k| STARTS[i].values.iter().position(|(v, _)| is_value(v, &k))).unwrap_or(0)
+}
+
+/// A start option's text as kept where its list has no such value (written by hand).
+pub(super) fn unlisted(s: &State, i: usize) -> Option<String> {
+    kept(s, i).filter(|k| STARTS[i].values.iter().all(|(v, _)| !is_value(v, k)))
+}
+
+/// A start option set back to a text its list does not have ([`unlisted`]).
+pub(super) fn set_unlisted(s: &mut State, i: usize, to: &str) {
+    let o = &STARTS[i];
+    match o.store {
+        Store::Menu => menu::set_value(s, o.key, Some(to)),
+        Store::Controls => {
+            if let Err(e) = set_controls_value(o.key, to) {
+                println!("settings       menu: controls.ini not written ({e})");
+            }
+        }
+    }
+    println!("settings       menu: {} at the next start -> {to}", o.key);
+}
+
+/// Whether what goes first (the environment, the command line) fixes the
+/// option. Nothing does one of `controls.ini`: a line there goes before the variable.
+pub(super) fn fixed(i: usize) -> bool {
+    match STARTS[i].first {
+        _ if STARTS[i].store == Store::Controls => false,
+        Some(first) if first.starts_with("--") => given(std::env::args(), first),
+        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        None => false,
+    }
+}
+
+/// Whether the command line `args` gives `option` a value of its own: with
+/// `auto` (what the launcher says for its default) the menu's goes first.
+fn given(args: impl Iterator<Item = String>, option: &str) -> bool {
+    let mut args = args.skip_while(|a| a != option && !a.starts_with(&format!("{option}=")));
+    let Some(arg) = args.next() else { return false };
+    let value = arg.split_once('=').map(|(_, v)| v.to_owned()).or_else(|| args.next());
+    value.is_none_or(|v| !v.trim().eq_ignore_ascii_case("auto"))
+}
+
+/// The variables `larp run` set from the menu's file (not fixed by the user).
+static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Notes that `var` was set from the menu's file at the start.
+pub fn set_by_menu(var: &'static str) {
+    SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
+}
+
+/// A start option set to its value `to` and kept.
+pub(super) fn set(s: &mut State, i: usize, to: usize) {
+    if let Err(e) = keep(s, i, to) {
+        println!("settings       menu: {e}");
+    }
+}
+
+/// [`set`], for a caller that tells the player when the file is not written.
+pub(super) fn keep(s: &mut State, i: usize, to: usize) -> Result<(), String> {
+    let o = &STARTS[i];
+    let value = o.values[to].0;
+    println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    match o.store {
+        Store::Menu => menu::keep_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)).map_err(|e| format!("menu_style.ini: {e}")),
+        Store::Controls => set_controls_value(o.key, value).map_err(|e| format!("controls.ini: {e}")),
+    }
+}
+
+// ---------------------------------------------------------------- restart
+
+/// Starts larp again with the same command line and ends this run. The
+/// variables `larp run` set from the menu's file are left out, so the new
+/// run reads that file again. The new run waits for this one to be gone, and this one goes only once
+/// no save is being written. Returns the note to show where the game goes on instead.
+pub(super) fn restart() -> &'static str {
+    let Ok(exe) = std::env::current_exe() else { return "look.restart.failed" };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1));
+    for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        cmd.env_remove(var);
+    }
+    println!("settings       menu: restarting");
+    match crate::modules::lifecycle::restart(cmd) {
+        NotRestarted::Saving => {
+            println!("settings       menu: not restarted, a save is still being written");
+            "look.restart.saving"
+        }
+        NotRestarted::Failed(e) => {
+            println!("settings       menu: restart not started ({e})");
+            "look.restart.failed"
+        }
+    }
+}
+
+// ------------------------------------------------------------ shader heap
+
+/// NVIDIA's shader heap for larp.exe as read at the start: none if it
+/// could not be read (no NVIDIA driver), else the profile's size in MiB
+/// (none: the driver's default, 512).
+static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
+
+/// The shader heap as `larp run` read it at the start; said in the log, as
+/// device-removed reports need it (the driver's 512 MiB default is a known
+/// cause of 0x887A0005, #2925).
+pub fn shader_heap_is(read: Option<Option<u32>>) {
+    if let Some(line) = heap_line(read) {
+        println!("nvidia         {line}");
+    }
+    *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// The log's line for the heap read at the start (`None`: no NVIDIA driver,
+/// nothing to say).
+fn heap_line(read: Option<Option<u32>>) -> Option<String> {
+    Some(match read? {
+        None => "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned(),
+        Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
+    })
+}
+
+// In a test by its own thread, as the row is there or not by it.
+#[cfg(test)]
+thread_local!(pub(super) static HEAP_READ: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) });
+
+#[cfg(test)]
+pub(super) fn heap() -> Option<Option<u32>> {
+    HEAP_READ.get()
+}
+
+#[cfg(not(test))]
+pub(super) fn heap() -> Option<Option<u32>> {
+    *HEAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The sizes `larp nv-profile` sets.
+pub(super) const HEAPS: [u32; 2] = [1024, 2048];
+
+/// The heap's size asked of `larp nv-profile` in this run, if any.
+static ASKED: Mutex<Option<u32>> = Mutex::new(None);
+
+pub(super) fn asked() -> Option<u32> {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The menu's request for Administrator rights: one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Request {
+    #[default]
+    None,
+    /// Windows asks the player now, for this size.
+    Open(u32),
+    /// The size, and whether the rights were given.
+    Answered(u32, bool),
+}
+
+fn locked(request: &Mutex<Request>) -> std::sync::MutexGuard<'_, Request> {
+    request.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether Windows asks the player now.
+pub(super) fn heap_waits(s: &State) -> bool {
+    matches!(*locked(&s.menu.heap_request), Request::Open(_))
+}
+
+/// The player's answer to Windows, once: the size, and whether the rights were given.
+pub(super) fn take_heap_answer(s: &State) -> Option<(u32, bool)> {
+    let mut now = locked(&s.menu.heap_request);
+    let Request::Answered(mb, given) = *now else { return None };
+    *now = Request::None;
+    if given {
+        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+    }
+    Some((mb, given))
+}
+
+/// Asks for the heap's size `mb` on a thread of its own, and gives the menu's note for it.
+/// The caller holds the settings' lock, and may be the window's thread: Windows handles that
+/// thread's messages inside the call, the window's procedure then wanted the lock its own
+/// thread held, and the game stood for good (1.0.14). While a request is open there is no other.
+pub(super) fn ask_heap(s: &State, mb: u32) -> &'static str {
+    #[cfg(not(test))]
+    return ask_heap_by(s, mb, set_heap);
+    // Never Windows' question in a test.
+    #[cfg(test)]
+    ask_heap_by(s, mb, |_, _| STAND_IN.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|by| by()))
+}
+
+fn ask_heap_by(s: &State, mb: u32, set: impl FnOnce(u32, isize) -> bool + Send + 'static) -> &'static str {
+    const WAITS: &str = "look.heap.waiting";
+    {
+        let mut now = locked(&s.menu.heap_request);
+        if *now != Request::None {
+            return WAITS;
+        }
+        *now = Request::Open(mb);
+    }
+    // Found here, as the menu was just used in it: Windows shows its question in front of it,
+    // where a request of no window can stay on the taskbar, under a borderless picture.
+    let owner = super::share::game_window();
+    let request = s.menu.heap_request.clone();
+    let made = std::thread::Builder::new().name("larp-heap-rights".into()).spawn(move || {
+        let given = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| set(mb, owner))).unwrap_or(false);
+        *locked(&request) = Request::Answered(mb, given);
+    });
+    if made.is_err() {
+        *locked(&s.menu.heap_request) = Request::None;
+        return "look.heap.refused";
+    }
+    WAITS
+}
+
+/// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first, for the window
+/// `owner`) for larp.exe and the title's executable. True if it was started. As
+/// [`run_elevated`]: on a thread of its own only, with no lock held.
+#[cfg_attr(test, allow(dead_code))]
+fn set_heap(mb: u32, owner: isize) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut params = format!("nv-profile --mb {mb}");
+    // `larp run <title exe> ...`: the title's executable by its name.
+    if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
+        && title.to_ascii_lowercase().ends_with(".exe")
+    {
+        params.push_str(&format!(" --exe \"{title}\""));
+    }
+    // Before the call: a question that is lost, or a game that stands in it, is seen by it.
+    println!("settings       menu: shader heap {mb} MiB: Windows asks for Administrator rights");
+    let answer = run_elevated(&exe, &params, owner);
+    println!("settings       menu: shader heap {mb} MiB {}", answer_line(answer));
+    answer.is_ok()
+}
+
+/// What the log says of Windows' answer: declined by the player, or failed and why.
+fn answer_line(answer: Result<(), u32>) -> String {
+    match answer {
+        Ok(()) => "asked as Administrator".to_owned(),
+        Err(windows_sys::Win32::Foundation::ERROR_CANCELLED) => "not asked: declined (Windows error 1223)".to_owned(),
+        Err(code) => format!("not asked: failed (Windows error {code})"),
+    }
+}
+
+/// Starts `exe` with `params` as Administrator, with no window of its own; Windows asks the
+/// player first, for the window `owner` (0: none). Windows' error code if it was not started.
+/// It stands until the player has answered, and handles its thread's messages meanwhile.
+fn run_elevated(exe: &std::path::Path, params: &str, owner: isize) -> Result<(), u32> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(params));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // All of it done at the return, as the thread ends right after; and no box of Windows'
+        // own over the game where it fails. (Its question comes all the same.)
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner as *mut _,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    // SAFETY: zero-ended strings that live through the call, a window or none; COM (which the
+    // shell may use) on this thread, left again where it was entered.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // (The code before anything else can change it.)
+        let answer = if ShellExecuteExW(&mut info) != 0 { Ok(()) } else { Err(GetLastError()) };
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        answer
+    }
+}
+
+/// What stands in for [`set_heap`] in a test of the rows.
+#[cfg(test)]
+pub(super) static STAND_IN: Mutex<Option<fn() -> bool>> = Mutex::new(None);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows' real question, by hand: a click in a small window whose procedure takes the
+    /// settings' lock at each message, as the game's does, and asks with that lock held. It
+    /// starts `whoami.exe`, which changes nothing, in place of `larp nv-profile`. Answer No,
+    /// then Yes. Run it alone, from a terminal that is not an Administrator's:
+    /// `cargo test --release -p larp-hle --lib -- --ignored --exact --nocapture settings::extra::tests::windows_question_by_hand`
+    #[test]
+    #[ignore = "opens Windows' question for Administrator rights: by hand only"]
+    fn windows_question_by_hand() {
+        use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        static CLICKED: AtomicBool = AtomicBool::new(false);
+        static OWNER: AtomicIsize = AtomicIsize::new(0);
+
+        extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            {
+                let held = crate::settings::state();
+                if message == wm::WM_LBUTTONDOWN
+                    && let Some(s) = held.as_ref()
+                    && !heap_waits(s)
+                {
+                    ask_heap_by(s, 1024, |_, owner| {
+                        OWNER.store(owner, Ordering::SeqCst);
+                        let windows = std::env::var_os("SystemRoot").expect("Windows' folder");
+                        run_elevated(&std::path::Path::new(&windows).join("System32").join("whoami.exe"), "", owner).is_ok()
+                    });
+                    CLICKED.store(true, Ordering::SeqCst);
+                }
+            }
+            // SAFETY: the window's own message.
+            unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        // SAFETY: a plain query.
+        assert!(unsafe { IsUserAnAdmin() } == 0, "this terminal has Administrator rights, so Windows would not ask: use a plain one");
+        let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        *crate::settings::state() = Some(crate::settings::test_state());
+        let (class, title) = (wide("larp-heap-question"), wide("LumeGX test"));
+        // SAFETY: a class and two windows of this thread, from strings that live through the calls.
+        let (window, label) = unsafe {
+            let made = wm::RegisterClassW(&wm::WNDCLASSW {
+                lpfnWndProc: Some(procedure),
+                lpszClassName: class.as_ptr(),
+                hCursor: wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW),
+                ..Default::default()
+            });
+            assert!(made != 0);
+            let none = std::ptr::null_mut();
+            let look = wm::WS_OVERLAPPED | wm::WS_CAPTION | wm::WS_VISIBLE;
+            let window = wm::CreateWindowExW(0, class.as_ptr(), title.as_ptr(), look, 200, 200, 560, 200, none, none, none, std::ptr::null());
+            assert!(!window.is_null());
+            // (A click on the label is the window's.)
+            let label = wm::CreateWindowExW(0, wide("STATIC").as_ptr(), title.as_ptr(), wm::WS_CHILD | wm::WS_VISIBLE, 20, 20, 500, 110, window, none, none, std::ptr::null());
+            wm::SetTimer(window, 1, 50, None);
+            (window, label)
+        };
+        let mut given = Vec::new();
+        for (n, answer) in ["No", "Yes"].into_iter().enumerate() {
+            let say = format!("Step {} of 2: click in this window with the mouse. Windows then asks for Administrator rights for whoami.exe: answer {answer}.", n + 1);
+            println!("{say}");
+            CLICKED.store(false, Ordering::SeqCst);
+            // SAFETY: the label's text, on its thread, with no lock held.
+            unsafe { wm::SetWindowTextW(label, wide(&say).as_ptr()) };
+            let (from, mut last, mut longest) = (Instant::now(), Instant::now(), Duration::ZERO);
+            let answered = loop {
+                assert!(from.elapsed() < Duration::from_secs(300), "no answer within five minutes");
+                let mut m = wm::MSG::default();
+                // SAFETY: this thread's messages, given to their windows.
+                unsafe {
+                    wm::GetMessageW(&mut m, std::ptr::null_mut(), 0, 0);
+                    wm::DispatchMessageW(&m);
+                }
+                if CLICKED.load(Ordering::SeqCst) {
+                    longest = longest.max(last.elapsed());
+                }
+                last = Instant::now();
+                if let Some((_, given)) = crate::settings::state().as_ref().and_then(take_heap_answer) {
+                    break given;
+                }
+            };
+            let named = OWNER.load(Ordering::SeqCst) == window as isize;
+            println!("  Windows' answer: {}. The window was named: {named}. Its thread's longest wait: {} ms.", if answered { "Yes" } else { "No" }, longest.as_millis());
+            assert!(named, "the question was not asked for the window clicked");
+            assert!(longest < Duration::from_secs(2), "the window's thread stood");
+            given.push(answered);
+        }
+        // SAFETY: this thread's window.
+        unsafe { wm::DestroyWindow(window) };
+        *crate::settings::state() = None;
+        assert_eq!(given, [false, true], "answered otherwise than asked for: run it again");
+        println!("Good: refused and given both came back, and the window went on meanwhile.");
+    }
+
+    /// The heap's size reaches the log at the start (#2925), and nothing is
+    /// said without an NVIDIA driver.
+    #[test]
+    fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
+        assert_eq!(heap_line(None), None);
+        assert_eq!(
+            heap_line(Some(None)).as_deref(),
+            Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
+        );
+        assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+    }
+
+    /// The log tells a player's No from a call that failed.
+    #[test]
+    fn a_declined_question_is_told_from_a_failed_one() {
+        assert_eq!(answer_line(Ok(())), "asked as Administrator");
+        assert_eq!(answer_line(Err(1223)), "not asked: declined (Windows error 1223)");
+        assert_eq!(answer_line(Err(2)), "not asked: failed (Windows error 2)");
+    }
+
+    /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
+    /// changes its line and keeps the others, instead of writing a file of
+    /// that one line.
+    #[test]
+    fn a_toggle_in_a_utf16_controls_ini_keeps_its_other_lines() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, bytes).expect("the file written");
+        set_controls_value_at(&path, "keyboard_driving", "1").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            after,
+            "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
+        );
+    }
+
+    /// A start option's row reads a UTF-16 controls.ini, and a first key
+    /// after a UTF-8 byte order mark, as the game does: the value in the
+    /// file, not the default.
+    #[test]
+    fn a_row_reads_its_value_from_a_utf16_or_bom_controls_ini() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-read16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let wide = dir.join("wide.ini");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&wide, bytes).expect("the file written");
+        let bom = dir.join("bom.ini");
+        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("the file written");
+        let (from_wide, from_bom) = (controls_value_at(&wide, "sensitivity"), controls_value_at(&bom, "sensitivity"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_wide.as_deref(), Some("2"));
+        assert_eq!(from_bom.as_deref(), Some("1.5"));
+    }
+
+    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
+    /// order mark is changed in place, not written a second time at the end.
+    #[test]
+    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "sensitivity", "3").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
+    }
+
+    /// The player's note behind a value stays, as in settings.ini.
+    #[test]
+    fn a_toggle_keeps_the_comment_of_its_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "invert_y = 0 ; as in the old game\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "invert_y", "1").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "invert_y = 1 ; as in the old game\r\njump = E\r\n");
+    }
+
+    /// A missing controls.ini is made with the one line; one that is there
+    /// but cannot be read (here a folder by that name) is not written over.
+    #[test]
+    fn a_controls_ini_that_cannot_be_read_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-unread-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
+        let missing = dir.join("missing.ini");
+        set_controls_value_at(&missing, "keyboard_driving", "1").expect("made");
+        let made = std::fs::read_to_string(&missing).unwrap_or_default();
+        let refused = set_controls_value_at(&dir.join("folder.ini"), "keyboard_driving", "1");
+        let still_a_folder = dir.join("folder.ini").is_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(made, "keyboard_driving = 1\r\n");
+        assert!(refused.is_err());
+        assert!(still_a_folder);
+    }
+
+    #[test]
+    fn a_controls_row_shows_the_value_the_game_reads() {
+        // `crate::modules::gameinput::mouse` takes a key's last line, skips
+        // empty values and a byte order mark; the row must show the same.
+        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
+        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
+        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
+        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
+    /// The launcher always names the streaming budget, `auto` for its
+    /// default, and the menu's number then counts: its row is not fixed.
+    #[test]
+    fn only_a_number_on_the_command_line_fixes_a_budget() {
+        let given = |line: &str| given(line.split(' ').map(str::to_owned), "--stream-budget");
+        assert!(!given("larp run --console series-s"));
+        assert!(!given("larp run --stream-budget auto --execute") && !given("larp run --stream-budget=AUTO"));
+        assert!(given("larp run --stream-budget 3000") && given("larp run --stream-budget=3000"));
+        assert!(is_value("1", "1.00") && !is_value("1", "1.1") && is_value("auto", "auto") && !is_value("", "auto"));
+    }
+
+    /// The first value of each is what the layer does with nothing kept.
+    #[test]
+    fn the_first_value_of_every_start_option_is_its_default() {
+        let first: Vec<(&str, &str)> = STARTS.iter().map(|o| (o.key, o.values[0].0)).collect();
+        assert_eq!(
+            first,
+            [
+                ("vehicle_auto_center", "auto"),
+                ("sensitivity", "1"),
+                ("invert_y", "0"),
+                ("wheel_invert", "0"),
+                ("controls", "auto"),
+                ("prompts", "auto"),
+                ("ds_triggers", "auto"),
+                ("mfg_unlocker", "0"),
+                ("fg_present_queue", "0"),
+                ("perf_overlay", "0"),
+                ("advisor", "1"),
+                ("stretch", "0"),
+                ("tearing", "0"),
+                ("stream_budget", ""),
+                ("card_budget", ""),
+            ]
+        );
+    }
+
+    /// Under 2500 MB only on a card known to have less than 5 GB; one kept before is shown until
+    /// another is chosen.
+    #[test]
+    fn the_streaming_budgets_go_by_the_cards_memory() {
+        for (mb, low) in [(4096, true), (5119, true), (5120, false), (6128, false), (8150, false), (16_384, false), (0, false)] {
+            assert_eq!(offers("stream_budget", "2000", mb), low, "{mb} MB");
+            assert!(["", "2500", "3000", "6000"].iter().all(|v| offers("stream_budget", v, mb)), "{mb} MB");
+            assert!(offers("card_budget", "2000", mb));
+        }
+        // (No card in the tests: not known.)
+        let mut s = crate::settings::test_state();
+        s.menu.values = Some(Default::default());
+        let i = start("stream_budget").unwrap();
+        let shown = |s: &State| listed(s, i).iter().map(|&j| STARTS[i].values[j].0).collect::<Vec<_>>();
+        assert_eq!(shown(&s), ["", "2500", "3000", "4000", "5000", "6000"]);
+        s.menu.values = Some([("stream_budget".to_owned(), "2000".to_owned())].into());
+        assert_eq!(shown(&s), ["", "2000", "2500", "3000", "4000", "5000", "6000"]);
+        assert_eq!(listed(&s, start("card_budget").unwrap()).len(), 6);
+    }
+
+    #[test]
+    fn every_start_option_has_a_default_first_and_distinct_values() {
+        for o in STARTS {
+            let mut seen: Vec<&str> = Vec::new();
+            for (v, _) in o.values {
+                assert!(!seen.contains(v), "{}: {v} twice", o.key);
+                seen.push(v);
+            }
+        }
+    }
+}

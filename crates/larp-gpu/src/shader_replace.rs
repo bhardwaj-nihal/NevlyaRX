@@ -1,0 +1,1136 @@
+//! Our own compiled shaders in place of the translator's output, chosen by
+//! the title program's hash (the binding contract: `shaders/replace/README.md`).
+//!
+//! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
+//! set, else the first that exists of `shader-replace` in the executable's
+//! folder (a distribution's layout) and `..\..\shader-replace` from it (the
+//! build tree: the executable is `target\<target>\<profile>\larp.exe`,
+//! and the build compiles the replacements into `target\shader-replace`).
+//! `larp run` and `translate` stop at their start, with the folders
+//! they looked for, when none is found or it cannot be read ([`open`]):
+//! the programs the layer runs are those with their replacements.
+//!
+//! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
+//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
+//! the code is replaced: the translation still runs (or comes from the
+//! shader cache, which therefore never holds a replacement) and its
+//! [`HostShader`] is kept, its `dxil` swapped for the file's bytes. So a
+//! replacement binds a subset of what the translation binds; that is
+//! checked against the container's `PSV0` at the program's first use.
+//!
+//! The folder is read once per process, at [`open`]; every file is checked
+//! then and a file that is not a usable container is refused with one
+//! line. A refused file, or a replacement whose bindings the host does not
+//! declare, leaves the translation in place.
+//!
+//! Beside a container, `<hash>.<stage>.views` declares the structure views
+//! the replacement traces with ray queries ([`View`]): what the translation
+//! of a program in `sites::TABLE` declares when its walk is substituted, for
+//! a program whose walk is not. [`apply`] adds them to the translation's
+//! interface. A view declared with `positions` also has its top level's
+//! instance array and the pool of the triangles' positions (`crate::rt`) and
+//! the counters (`u252`) bound, for the replacement's position reads. A
+//! `heap` line says the replacement also traces structures it picks from the
+//! view heap by index, which the layer shows in their slots (`crate::rt`
+//! "heap slots").
+//!
+//! A program that does not translate has no interface to take. Its
+//! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
+//! interface is made from the console's layout and that file
+//! ([`without_translation`]).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
+use larp_shader::emit::{
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
+    USER_GROUP_BASE, UserData,
+};
+use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+
+/// The stages a replacement can be for, as the layer names them.
+const STAGES: [(&str, ShaderKind); 4] = [
+    ("vertex", ShaderKind::Vertex),
+    ("pixel", ShaderKind::Pixel),
+    ("compute", ShaderKind::Compute),
+    ("mesh", ShaderKind::Mesh),
+];
+
+/// The layer's name of a translated program's stage.
+pub fn stage_name(stage: HwStage) -> Option<&'static str> {
+    match stage {
+        HwStage::Vs => Some("vertex"),
+        HwStage::Ps => Some("pixel"),
+        HwStage::Cs => Some("compute"),
+        HwStage::Ms => Some("mesh"),
+        _ => None,
+    }
+}
+
+/// A resource bound by register, as `PSV0` lists it.
+#[derive(Debug, Clone, Copy)]
+struct Binding {
+    /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
+    /// structured), 6 to 9 UAV (the same, and structured with a counter).
+    kind: u32,
+    space: u32,
+    lower: u32,
+    upper: u32,
+    /// Whether the resource is a `RaytracingAccelerationStructure` (DXIL
+    /// resource kind 16, in the records of `PSV0` version 1 and later; a raw
+    /// SRV by its type).
+    structure: bool,
+}
+
+/// DXIL's resource kind of a `RaytracingAccelerationStructure`.
+const KIND_STRUCTURE: u32 = 16;
+
+/// A structure view a replacement declares: the host top level bound at
+/// `t<SLOT_RTAS + k> space1` is the one the title's view names that begins
+/// at dword `dword` of the descriptor table at root parameter `slot`, as the
+/// translation of a substituted walk declares it (`emit::sites`: root SRV
+/// `SLOT_RTAS + k` and a user-data dword of kind `USER_RTAS + k` naming the
+/// table and dword, which the shader does not read).
+///
+/// With `positions` (the word after the dword): also the root UAVs
+/// `u<SLOT_INSTANCES + k> space1`, the instance array of that top level,
+/// `u<SLOT_POOL> space1`, the pool of the bottom levels' copies of their
+/// triangles' positions, and `u<SLOT_RT_COUNTS> space1`, the counters the
+/// replacement adds to (`crate::rt::POSITION_COUNTS_AT`), all read only but
+/// the counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct View {
+    k: u8,
+    slot: u8,
+    dword: u32,
+    positions: bool,
+}
+
+impl std::fmt::Display for Binding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (class, what) = match self.kind {
+            4 if self.structure => ('t', "ray-tracing structure"),
+            1 => ('s', "sampler"),
+            2 => ('b', "constant buffer"),
+            3 => ('t', "typed SRV"),
+            4 => ('t', "raw SRV"),
+            5 => ('t', "structured SRV"),
+            6 => ('u', "typed UAV"),
+            7 => ('u', "raw UAV"),
+            8 => ('u', "structured UAV"),
+            9 => ('u', "structured UAV with a counter"),
+            _ => ('?', "resource of unknown type"),
+        };
+        write!(f, "{what} {class}{}", self.lower)?;
+        if self.upper != self.lower {
+            write!(f, "..{}", self.upper)?;
+        }
+        write!(f, " space{}", self.space)
+    }
+}
+
+/// A usable file of the folder.
+struct File {
+    path: PathBuf,
+    /// The container, its digest set if the file's did not match.
+    bytes: Vec<u8>,
+    /// Whether the file's digest was wrong (zero: compiled without
+    /// validation) and was set.
+    digest_set: bool,
+    bindings: Vec<Binding>,
+    /// The structure views its `.views` file declares (none without one).
+    views: Vec<View>,
+    /// Its `.views` file has a `heap` line: it picks structures from the view heap.
+    heap: bool,
+    /// Its `.interface` file, for a program that does not translate.
+    interface: Option<Interface>,
+}
+
+/// The usable files of the folder, or why the folder was not read.
+static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+
+/// Programs replaced; files refused (when the folder was read, or at a
+/// program's first use); files whose program does not translate.
+static REPLACED: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
+/// Programs replaced without a translation (an interface from the layout and the file).
+static WITHOUT: AtomicU64 = AtomicU64::new(0);
+
+/// The programs whose replacement in use picks structures from the view heap, by hash.
+static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
+/// - `user <index> group-base`: user-data dword `index` is the number of the first thread
+///   group in x (`USER_GROUP_BASE`), which a dispatch in parts sets;
+/// - `strides`: the root SRV `t<SLOT_STRIDES> space1`, the stride table of the view heap's
+///   buffer views, which also has those views made ready for the dispatch;
+/// - `sampler <n> <w0> <w1> <w2> <w3> [compare]`: the immediate sampler `s<n> space0`, the
+///   console's four sampler words in hex (a comparison sampler with `compare`), `n` from 0
+///   without gaps.
+///
+/// The rest of the interface is the console layout's (see [`without_translation`]).
+#[derive(Debug, Clone, Default)]
+struct Interface {
+    group_base: Option<u32>,
+    strides: bool,
+    samplers: Vec<([u32; 4], bool)>,
+}
+
+/// The usable file for program `hash` of `stage`.
+fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    files().get(&(hash.to_owned(), stage))
+}
+
+/// Reads the folder, once. Called at the start of `larp run` and
+/// `translate`, before any program is translated; each stops on the error,
+/// which names the folders looked for.
+pub fn open() -> Result<(), String> {
+    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+}
+
+/// The usable files, read by [`open`] at the start.
+fn files() -> &'static HashMap<(String, &'static str), File> {
+    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
+/// first that exists of `<executable's folder>\shader-replace` and
+/// `<executable's folder>\..\..\shader-replace`.
+fn folder() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
+        return Ok(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
+    let at = exe.parent().unwrap_or(Path::new("."));
+    let looked: Vec<PathBuf> =
+        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
+        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
+        format!(
+            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
+            looked.join(", ")
+        )
+    })
+}
+
+/// The fog laid over the picture (`shaders/replace/577248728544d74b.compute.hlsl`).
+const FOG_APPLY: &str = "577248728544d74b";
+
+/// The one program of the fog and cloud march with a replacement (`CS_Gather_Classified_4`), which walks in the title's steps:
+/// left out where the translations of the march walk in longer ones (`LARP_FOG_STEPS`).
+const FOG_MARCH: &str = "7c1419b5888b6d38";
+/// Lights of our own that are used only where their switch is `1`: the switch, the programs, what they light.
+const ON_REQUEST: [(&str, &[&str], &str); 4] = [
+    ("LARP_NIGHT_GROUND", &["7e39ed4b99383eeb"], "ground with glints while no sun shines"),
+    ("LARP_SEE_THROUGH", &["1702071f810bed34", "a9a0b814cd938ec0"], "surfaces that light comes through"),
+    ("LARP_SKIN_LIGHT", &["e3bcc5316b65b7b0", "01999631eaafe981"], "skin"),
+    ("LARP_HAIR_LIGHT", &["a944b2f732760372", "e5a6ec7657990b89"], "hair"),
+];
+
+/// Replacements that LumeGX had once and ships no more: a newer version unpacked over an old one
+/// leaves their files in the folder. The tiled sun shadows' (1.0.0) is slower than the
+/// translation that took its place.
+const GONE: [&str; 1] = ["191ecaed66eea3b1"];
+
+/// Whether the file at `path` is of a replacement in [`GONE`].
+fn gone(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| GONE.iter().any(|g| n.starts_with(g)))
+}
+
+/// Whether the file at `path` is of the replacement for `program`, which a switch leaves where it is for the title's own.
+fn left_out(path: &Path, program: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(program))
+}
+
+/// A digest of all that the usable files put in place of a translation.
+pub(crate) fn digest() -> [u8; 32] {
+    let mut files: Vec<_> = FOLDER.get().and_then(|f| f.as_ref().ok()).into_iter().flatten().collect();
+    files.sort_by_key(|(key, _)| *key);
+    let mut hash = blake3::Hasher::new();
+    for ((program, stage), file) in files {
+        let views = format!("{program} {stage} {} {} {:?}", views_text(&file.views), file.heap, file.interface);
+        for part in [views.as_bytes(), &file.bytes] {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+    let mut files = HashMap::new();
+    let mut refused = 0u64;
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    paths.sort();
+    paths.retain(|p| {
+        let gone = gone(p);
+        if gone {
+            tracing::info!(file = %p.display(), "shader replacements: a file of an older version is not used; it can be deleted");
+        }
+        !gone
+    });
+    if !crate::perf_flags::speed_on("LARP_FOG_APPLY") {
+        tracing::info!("shader replacements: the fog is laid over the picture by the title's own program (LARP_FOG_APPLY=0)");
+        paths.retain(|p| !left_out(p, FOG_APPLY));
+    }
+    if larp_shader::emit::fog_steps() != 0 {
+        tracing::info!(thousandths = larp_shader::emit::fog_steps(), "the fog and cloud march goes in longer steps the farther it is (LARP_FOG_STEPS)");
+        paths.retain(|p| !left_out(p, FOG_MARCH));
+    }
+    for (switch, programs, what) in ON_REQUEST {
+        if std::env::var(switch).is_ok_and(|v| v.trim() == "1") {
+            tracing::info!("shader replacements: {what}: our own light ({switch}=1)");
+        } else {
+            paths.retain(|p| !programs.iter().any(|program| left_out(p, program)));
+        }
+    }
+    let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
+    let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    for path in paths {
+        match load(&path) {
+            Ok((key, file)) => {
+                files.insert(key, file);
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+            }
+        }
+    }
+    for path in declarations {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".views").ok_or_else(|| {
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
+        });
+        let declared = declared.and_then(|(hash, stage, _)| {
+            let key = (hash, stage);
+            if !files.contains_key(&key) {
+                return Err(format!(
+                    "a declaration of structure views with no usable {}.{}.dxil beside it",
+                    key.0, key.1
+                ));
+            }
+            let views = views(&path);
+            match views {
+                Ok((views, heap)) => {
+                    let file = files.get_mut(&key).expect("checked above");
+                    file.views = views;
+                    file.heap = heap;
+                    Ok(())
+                }
+                Err(why) => {
+                    // The container was written to trace these views: without them it is not used.
+                    let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
+                    Err(format!("{why}; the replacement {name} beside it is not used"))
+                }
+            }
+        });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
+    for path in interfaces {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".interface")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.interface".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
+                }
+                let interface = read_interface(&path)?;
+                files.get_mut(&key).expect("checked above").interface = Some(interface);
+                Ok(())
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+        }
+    }
+    REFUSED.fetch_add(refused, Relaxed);
+    tracing::info!(
+        folder = %dir.display(),
+        usable = files.len(),
+        with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
+        with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        refused,
+        "shader replacements: folder read"
+    );
+    Ok(files)
+}
+
+/// The (hash, stage name, stage) a file of the folder is for, by its name:
+/// `<16 lower-case hex digits>.<stage><suffix>`.
+fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
+    name.strip_suffix(suffix)
+        .and_then(|stem| stem.split_once('.'))
+        .filter(|(hash, _)| hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
+}
+
+/// The structure views a `.views` file declares: one per line, `<k> <root
+/// parameter> <dword>` (decimal; `#` begins a comment), `k` below
+/// `RTAS_VIEWS` and each at most once, the dword a multiple of 8 (a view
+/// descriptor is 32 bytes), optionally followed by the word `positions`
+/// ([`View`]); and a line `heap` for a replacement that also picks
+/// structures from the view heap. Whether it has that line.
+fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut views: Vec<View> = Vec::new();
+    let mut heap = false;
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "heap" {
+            heap = true;
+            continue;
+        }
+        let bad =
+            |what: &str| format!("line {}: {what} (a line is `<k> <root parameter> <dword>` [positions])", n + 1);
+        let mut words: Vec<&str> = line.split_whitespace().collect();
+        let positions = words.len() == 4 && words[3] == "positions";
+        if positions {
+            words.pop();
+        }
+        let words: Vec<u32> = words
+            .into_iter()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| bad("not three decimal numbers"))?;
+        let &[k, slot, dword] = words.as_slice() else {
+            return Err(bad("not three numbers"));
+        };
+        if k >= u32::from(RTAS_VIEWS) {
+            return Err(bad(&format!("structure view {k}: there are {RTAS_VIEWS} (t{SLOT_RTAS}..)")));
+        }
+        let slot = u8::try_from(slot).map_err(|_| bad(&format!("root parameter {slot}")))?;
+        if dword % 8 != 0 {
+            return Err(bad(&format!("dword {dword} is not the start of a descriptor (a multiple of 8)")));
+        }
+        if views.iter().any(|v| u32::from(v.k) == k) {
+            return Err(bad(&format!("structure view {k} declared twice")));
+        }
+        views.push(View { k: k as u8, slot, dword, positions });
+    }
+    if views.is_empty() {
+        return Err("it declares no structure view".to_owned());
+    }
+    Ok((views, heap))
+}
+
+/// What an `.interface` file declares ([`Interface`]).
+fn read_interface(path: &Path) -> Result<Interface, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut f = Interface::default();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| format!("line {}: {what}", n + 1);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["user", index, "group-base"] => {
+                let index = index.parse().map_err(|_| bad("not a decimal user-data dword"))?;
+                if f.group_base.replace(index).is_some() {
+                    return Err(bad("the group base declared twice"));
+                }
+            }
+            ["strides"] => f.strides = true,
+            ["sampler", at, w @ ..] if (4..=5).contains(&w.len()) => {
+                let at: usize = at.parse().map_err(|_| bad("not a decimal sampler number"))?;
+                if at != f.samplers.len() {
+                    return Err(bad(&format!("sampler {at} where s{} comes next", f.samplers.len())));
+                }
+                let compare = match w.get(4) {
+                    None => false,
+                    Some(&"compare") => true,
+                    Some(_) => return Err(bad("the word after the sampler's four is not `compare`")),
+                };
+                let mut words = [0u32; 4];
+                for (k, word) in w[..4].iter().enumerate() {
+                    words[k] = u32::from_str_radix(word.trim_start_matches("0x"), 16)
+                        .map_err(|_| bad("a sampler word that is not hex"))?;
+                }
+                f.samplers.push((words, compare));
+            }
+            _ => {
+                return Err(bad(
+                    "not `user <index> group-base`, `strides` or `sampler <n> <four hex words> [compare]`",
+                ));
+            }
+        }
+    }
+    Ok(f)
+}
+
+/// A file of the folder: its key (hash, stage) and contents, or why it is
+/// refused.
+fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+        return Err(
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+        );
+    };
+    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
+    if c.size != bytes.len() {
+        return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
+    }
+    let part = c.part(FourCC::DXIL).ok_or("a container without a DXIL part")?;
+    let program = DxilProgram::parse(part.data).map_err(|e| format!("its DXIL part does not parse: {e}"))?;
+    if program.kind != kind {
+        return Err(format!("a {:?} program, named {stage}", program.kind));
+    }
+    if c.part(FourCC::RTS0).is_some() {
+        return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
+    }
+    let bindings = bindings(&c)?;
+    let digest = larp_shader::emit::container_digest(&bytes);
+    let digest_set = bytes[4..20] != digest;
+    if digest_set {
+        bytes[4..20].copy_from_slice(&digest);
+    }
+    let file = File {
+        path: path.to_owned(),
+        bytes,
+        digest_set,
+        bindings,
+        views: Vec::new(),
+        heap: false,
+        interface: None,
+    };
+    Ok(((hash, stage), file))
+}
+
+/// The resources a container binds by register (`PSV0`: the runtime
+/// info's size and the info, the resource count, the record size, the
+/// records, each starting type, space, lower and upper register, from
+/// version 1 (24-byte records) then the resource kind and flags).
+fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
+    let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    let word = |at: usize| {
+        psv.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .ok_or_else(|| "a PSV0 part cut short".to_owned())
+    };
+    let info = word(0)? as usize;
+    let count = word(4 + info)? as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let stride = word(8 + info)? as usize;
+    if stride < 16 {
+        return Err(format!("PSV0 resource records of {stride} bytes"));
+    }
+    (0..count)
+        .map(|i| {
+            let at = 12 + info + i * stride;
+            Ok(Binding {
+                kind: word(at)?,
+                space: word(at + 4)?,
+                lower: word(at + 8)?,
+                upper: word(at + 12)?,
+                structure: stride >= 24 && word(at + 16)? == KIND_STRUCTURE,
+            })
+        })
+        .collect()
+}
+
+/// Whether the host's root signature declares register `register` of
+/// binding `b`'s kind for a stage translated as `host`
+/// (`pipeline::host::HostPipeline::new`): user data as root constants at
+/// `b0 space0`, root views at `b/t/u<root parameter> space1` (SRVs and UAVs
+/// are raw views or, the layer's own, root descriptors), immediate samplers
+/// at `s<n> space0`. A structure binds only at a host structure's slot
+/// (`t<SLOT_RTAS + k>`), and nothing else does.
+fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
+    let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
+    match b.kind {
+        2 => {
+            (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
+        }
+        4 => root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure,
+        7 => root(&host.root_uavs),
+        1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
+        _ => false,
+    }
+}
+
+/// What the host declares for a stage translated as `host`, for the log.
+fn interface(host: &HostShader) -> String {
+    let slots = |s: &[u8]| s.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    let user = host
+        .user_data
+        .iter()
+        .map(|u| format!("{}:{}/{:?}/{}", u.index, u.slot, u.root, u.dword))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (structures, raw): (Vec<u8>, Vec<u8>) = host.root_srvs.iter().partition(|&&s| is_rtas_slot(s));
+    format!(
+        "user data b0 space0 {} dwords [dword:root parameter/type/dword {user}]; root CBVs b space1 [{}]; raw SRVs t \
+         space1 [{}]; structures t space1 [{}]; raw UAVs u space1 [{}]; immediate samplers s0..s{} space0",
+        host.user_data_dwords(),
+        slots(&host.root_cbvs),
+        slots(&raw),
+        slots(&structures),
+        slots(&host.root_uavs),
+        host.static_samplers.len() as i64 - 1,
+    )
+}
+
+/// The declared structure views, for the log: `t<slot>=<root parameter>/<dword>`, and
+/// `+positions` for one declared with them.
+fn views_text(views: &[View]) -> String {
+    if views.is_empty() {
+        return "none declared".to_owned();
+    }
+    let positions = |v: &View| {
+        if v.positions {
+            format!("+positions(u{},u{})", crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL)
+        } else {
+            String::new()
+        }
+    };
+    views
+        .iter()
+        .map(|v| format!("t{}={}/{}{}", SLOT_RTAS + v.k, v.slot, v.dword, positions(v)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
+fn reads_positions(file: &File) -> bool {
+    file.bindings.iter().any(|b| {
+        b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
+    })
+}
+
+/// vkd3d-proton's hash of a shader (`vkd3d_shader_hash`, FNV-1 over the
+/// bytes): the name of its dumps (`VKD3D_SHADER_DUMP_PATH`).
+fn fnv1(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b))
+}
+
+/// `host` with the structure views `views` declared as the translation of a
+/// substituted walk declares them (`emit::sites`): root SRV `SLOT_RTAS + k`,
+/// and a user-data dword of kind `USER_RTAS + k` naming the view's table and
+/// dword, at the first dword after the translation's last (so the root
+/// constants, `user_data_dwords`, cover it). A view the translation already
+/// declares must be declared at the same place; why not otherwise.
+fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
+    let mut with = host.clone();
+    for v in views {
+        let root = RootType::Other(USER_RTAS + u32::from(v.k));
+        if let Some(u) = host.user_data.iter().find(|u| u.root == root) {
+            if (u.slot, u.dword) != (v.slot, v.dword) {
+                return Err(format!(
+                    "it declares structure view {} at root parameter {} dword {}, the translation at root parameter {} \
+                     dword {}",
+                    v.k, v.slot, v.dword, u.slot, u.dword
+                ));
+            }
+        } else {
+            let index = with.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
+            with.user_data.push(UserData { index, slot: v.slot, root, dword: v.dword });
+        }
+        let slot = SLOT_RTAS + v.k;
+        if !with.root_srvs.contains(&slot) {
+            with.root_srvs.push(slot);
+        }
+        if v.positions {
+            for slot in [crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL, SLOT_RT_COUNTS] {
+                if !with.root_uavs.contains(&slot) {
+                    with.root_uavs.push(slot);
+                }
+            }
+        }
+    }
+    Ok(with)
+}
+
+/// Puts the replacement for program `hash` of `stage`, if the folder has a
+/// usable one, in place of `host`'s code, with the structure views it
+/// declares added to the interface. The file's path when it did.
+pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    let file = file(hash, stage)?;
+    if let Some(needs) = lacking(file) {
+        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it needs {needs}");
+        return None;
+    }
+    let with = match with_views(host, &file.views) {
+        Ok(with) => with,
+        Err(why) => {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "shader replacement refused: {why}; the translation is used"
+            );
+            return None;
+        }
+    };
+    let undeclared = file.bindings.iter().find_map(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
+    });
+    if let Some(b) = undeclared {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
+             declares: {}); the translation is used",
+            interface(&with)
+        );
+        return None;
+    }
+    *host = with;
+    host.dxil = file.bytes.clone();
+    // The replacement's own code says how it reads its views: no place is
+    // shown an unsigned twin for it (`crate::halves`).
+    host.half_views.clear();
+    host.half_accesses = 0;
+    // And it takes every entry of its tables as a view's slot alone: none
+    // is named by its bytes' place for it
+    // (`larp_shader::emit::BYTES_IN_HEAP`).
+    host.slot_views = host
+        .user_data
+        .iter()
+        .filter(|u| u.root == RootType::Table)
+        .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // (nor are the translation's meetings its)
+    host.lds_meetings = [0; 2];
+    REPLACED.fetch_add(1, Relaxed);
+    if file.heap {
+        let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
+        if !heap.iter().any(|h| h == hash) {
+            heap.push(hash.to_owned());
+        }
+    }
+    tracing::info!(
+        hash,
+        stage,
+        file = %file.path.display(),
+        size = file.bytes.len(),
+        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
+        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
+        digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
+        structure_views = %views_text(&file.views),
+        heap_structures = file.heap,
+        positions = if reads_positions(file) { "read" } else { "not read" },
+        interface = %interface(host),
+        "shader replaced"
+    );
+    Some(&file.path)
+}
+
+/// What the replacement for program `hash` of `stage` needs and this host has not or does not use: it is left out
+/// for that, which is no refusal ([`apply`]).
+pub fn needs(hash: &str, stage: &str) -> Option<&'static str> {
+    lacking(file(hash, stage)?)
+}
+
+fn lacking(file: &File) -> Option<&'static str> {
+    use larp_shader::emit::{host_ray_queries, host_uses_wave32};
+    missing(traces(&file.bytes), wave_lanes(&file.bytes), host_ray_queries(), host_uses_wave32())
+}
+
+/// What a replacement that traces (`traces`) in waves of at least `lanes` misses on a host with ray queries
+/// (`rays`), or whose waves are 32 lanes at most (`narrow`).
+fn missing(traces: bool, lanes: u32, rays: bool, narrow: bool) -> Option<&'static str> {
+    if traces && !rays {
+        // (the translation's own sites miss there)
+        return Some("ray queries, which are off or missing here");
+    }
+    // (NVIDIA's waves are 32 lanes, and it refuses a pipeline that asks for 64)
+    (narrow && lanes > 32).then_some("waves of 64 lanes, which the host has not")
+}
+
+/// Whether a compiled container uses inline ray queries: its `SFI0` feature flags ask for
+/// ray tracing tier 1.1 (`D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1`).
+fn traces(dxil: &[u8]) -> bool {
+    let Ok(c) = Container::parse(dxil) else {
+        return false;
+    };
+    c.part(FourCC::SFI0)
+        .and_then(|p| <[u8; 8]>::try_from(p.data.get(..8)?).ok())
+        .is_some_and(|features| u64::from_le_bytes(features) & 0x10_0000 != 0)
+}
+
+/// The fewest lanes a wave of the container's program may have (`PSV0`: the
+/// runtime info after its size); 0 where it does not say.
+fn wave_lanes(dxil: &[u8]) -> u32 {
+    let Ok(c) = Container::parse(dxil) else { return 0 };
+    c.part(FourCC::PSV0)
+        .and_then(|p| <[u8; 4]>::try_from(p.data.get(20..24)?).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// Program `hash` of `stage` does not translate: said if the folder has a
+/// replacement for it, which then is not used.
+pub fn untranslated(hash: &str, stage: &str) {
+    let Some(file) = file(hash, stage) else {
+        return;
+    };
+    if file.interface.is_some() {
+        // Its interface from the layout was refused: said there.
+        return;
+    }
+    UNTRANSLATED.fetch_add(1, Relaxed);
+    tracing::warn!(
+        hash,
+        stage,
+        file = %file.path.display(),
+        "shader replacement not used: the program does not translate, and its binding interface comes from the \
+         translation"
+    );
+}
+
+/// For program `hash` of `stage`, which does not translate, the interface
+/// its replacement's `.interface` file asks for, if the folder has both: what
+/// [`apply`] then puts the replacement in. Made from the console layout
+/// `native`, as the translation binds the same parameters:
+/// - user data for each `Constants` and `Table` parameter: dword `d` of the
+///   parameter at index `user_data + d` (a parameter's ranges share it);
+/// - the table lists `t<SLOT_TABLES>` when a table holds views;
+/// - root descriptors (`Descriptor` parameters) as root views `b`, `t` or
+///   `u<root parameter> space1` by the kind the used-resource list gives (a
+///   root UAV gets no bias dword: the replacement reads it from its start);
+/// - what the file adds ([`Interface`]).
+///
+/// A program with a spilled user-data table is refused (its parameters'
+/// dwords are not where the layout says), as is a layout parameter of another
+/// kind.
+pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
+    let file = file(hash, stage)?;
+    let f = file.interface.as_ref()?;
+    let refuse = |why: String| {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
+        None
+    };
+    if larp_shader::spill::is_spilled(native) {
+        return refuse("the program does not translate and has a spilled user-data table".to_owned());
+    }
+    let mut host = HostShader {
+        stage: native.stage,
+        dxil: Vec::new(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    for p in &native.layout {
+        match p.root {
+            RootType::Constants | RootType::Table => {
+                for dword in 0..p.sgprs.max(1) {
+                    let index = u32::from(p.user_data) + dword;
+                    if !host.user_data.iter().any(|u| u.index == index) {
+                        host.user_data.push(UserData { index, slot: p.slot, root: p.root, dword });
+                    }
+                }
+            }
+            RootType::Descriptor => {
+                let kinds: Vec<ResourceType> =
+                    native.used.iter().filter(|u| u.slot == p.slot && u.root == p.root).map(|u| u.kind).collect();
+                let list = match kinds.first() {
+                    Some(ResourceType::Cbv) => &mut host.root_cbvs,
+                    Some(ResourceType::Srv) => &mut host.root_srvs,
+                    Some(ResourceType::Uav) => &mut host.root_uavs,
+                    _ => return refuse(format!("root descriptor parameter {} is read as {kinds:?}", p.slot)),
+                };
+                if !list.contains(&p.slot) {
+                    list.push(p.slot);
+                }
+            }
+            RootType::ImmediateSampler | RootType::ResourceHeap | RootType::SamplerHeap => {}
+            RootType::Other(n) => return refuse(format!("a layout parameter of kind {n}")),
+        }
+    }
+    let views_in_tables =
+        native.used.iter().any(|u| u.root == RootType::Table && !matches!(u.kind, ResourceType::Sampler));
+    if views_in_tables {
+        host.root_srvs.push(SLOT_TABLES);
+    }
+    if f.strides {
+        host.root_srvs.push(SLOT_STRIDES);
+    }
+    // The bytes each raw buffer view of the heap begins early by, as the
+    // translation binds them for a program that reads views from tables or
+    // the heap.
+    if views_in_tables || f.strides {
+        host.root_srvs.push(SLOT_SHIFTS);
+    }
+    if let Some(index) = f.group_base {
+        if host.user_data.iter().any(|u| u.index == index) {
+            return refuse(format!("user-data dword {index} is the layout's and the group base's"));
+        }
+        host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
+    }
+    for &(words, compare) in &f.samplers {
+        let s = StaticSampler::from_words_for(words, compare);
+        host.samplers.push(words);
+        host.static_samplers.push(s);
+    }
+    host.user_data.sort_by_key(|u| u.index);
+    WITHOUT.fetch_add(1, Relaxed);
+    tracing::debug!(
+        hash,
+        stage,
+        file = %file.path.display(),
+        interface = %interface(&host),
+        "shader replacement: the program does not translate, the replacement's interface is made from the console \
+         layout and its .interface file"
+    );
+    Some(host)
+}
+
+/// Whether the replacement in use for program `hash` picks structures from
+/// the view heap (its `.views` file's `heap` line).
+pub fn heap_structures(hash: &str) -> bool {
+    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+}
+
+/// Programs replaced, files refused and files for programs that do not
+/// translate (and have no interface of their own), since the start.
+pub fn counts() -> [u64; 3] {
+    [REPLACED.load(Relaxed), REFUSED.load(Relaxed), UNTRANSLATED.load(Relaxed)]
+}
+
+/// The diagnostics report's line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report() {
+    let [replaced, refused, untranslated] = counts();
+    let without_translation = WITHOUT.load(Relaxed);
+    tracing::debug!(
+        replaced,
+        without_translation,
+        refused,
+        untranslated,
+        "shader replacements since the start: programs replaced, of which without a translation (an interface \
+         from the layout), files refused (when the folder was read or at the program's first use), files for \
+         programs that do not translate"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    /// A ray query's getters that D3D12 defines only for a committed hit.
+    const HIT_ONLY: [&str; 11] = [
+        "CommittedInstanceIndex",
+        "CommittedInstanceID",
+        "CommittedInstanceContributionToHitGroupIndex",
+        "CommittedGeometryIndex",
+        "CommittedPrimitiveIndex",
+        "CommittedTriangleFrontFace",
+        "CommittedTriangleBarycentrics",
+        "CommittedObjectRayOrigin",
+        "CommittedObjectRayDirection",
+        "CommittedObjectToWorld",
+        "CommittedWorldToObject",
+    ];
+
+    /// `code` with its comments blanked, newlines kept.
+    fn uncommented(code: &str) -> String {
+        let mut out = String::with_capacity(code.len());
+        let mut rest = code;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("//") {
+                let end = after.find('\n').unwrap_or(after.len());
+                rest = &after[end..];
+            } else if let Some(after) = rest.strip_prefix("/*") {
+                let end = after.find("*/").map_or(after.len(), |e| e + 2);
+                out.extend(after[..end].chars().filter(|&c| c == '\n'));
+                rest = &after[end..];
+            } else {
+                let c = rest.chars().next().unwrap();
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        out
+    }
+
+    fn names(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
+    }
+
+    /// The lines of `code` that read a committed hit with no enclosing block an `if` on the hit
+    /// opens: on `COMMITTED_TRIANGLE_HIT`, `CommittedStatus()`, or a name set from either.
+    fn unguarded(code: &str) -> Vec<usize> {
+        let hit_names: HashSet<&str> = code
+            .split(';')
+            .filter(|s| s.contains(".CommittedStatus()"))
+            .filter_map(|s| names(s.split_once('=')?.0).last())
+            .collect();
+        let tests_hit = |head: &str| {
+            names(head).any(|w| w == "if")
+                && (head.contains("COMMITTED_TRIANGLE_HIT")
+                    || head.contains("CommittedStatus()")
+                    || names(head).any(|w| hit_names.contains(w)))
+        };
+        let (mut heads, mut from, mut found) = (Vec::new(), 0, Vec::new());
+        for (at, c) in code.char_indices() {
+            match c {
+                '{' => {
+                    heads.push(tests_hit(&code[from..at]));
+                    from = at + 1;
+                }
+                '}' => {
+                    heads.pop();
+                    from = at + 1;
+                }
+                ';' => from = at + 1,
+                '.' if HIT_ONLY.iter().any(|g| code[at + 1..].starts_with(g)) && !heads.contains(&true) => {
+                    found.push(code[..at].matches('\n').count() + 1)
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// D3D12 leaves a committed hit's instance, geometry, primitive, face and barycentrics
+    /// undefined on a miss, and a card may remove the device on such a read: every replacement
+    /// reads them only inside a branch on its query's hit (`shaders/replace/README.md`,
+    /// "Ray tracing"). A source check; the compiled code keeps the branch where it is `[branch]`.
+    /// A container with a `PSV0` part that asks for waves of `lanes`.
+    fn asks_for(lanes: u32) -> Vec<u8> {
+        let mut info = vec![0u8; 52];
+        info[16..20].copy_from_slice(&lanes.to_le_bytes());
+        info[20..24].copy_from_slice(&lanes.to_le_bytes());
+        let mut part = b"PSV0".to_vec();
+        part.extend((info.len() as u32 + 4).to_le_bytes());
+        part.extend((info.len() as u32).to_le_bytes());
+        part.extend(info);
+        let mut out = b"DXBC".to_vec();
+        out.extend([0; 16]);
+        for n in [1, 36 + part.len() as u32, 1, 36] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(part);
+        out
+    }
+
+    #[test]
+    fn what_an_older_version_left_is_not_used_and_nothing_shipped_is_refused() {
+        let old = ["compute.dxil", "compute.views", "compute.interface"].map(|e| format!("x/191ecaed66eea3b1.{e}"));
+        assert!(old.iter().all(|p| super::gone(std::path::Path::new(p))));
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut seen = 0;
+        for file in std::fs::read_dir(shipped).unwrap().flatten() {
+            assert!(!super::gone(&file.path()), "{} ships and is refused", file.path().display());
+            seen += 1;
+        }
+        assert!(seen > 0);
+    }
+
+    /// NVIDIA's waves have 32 lanes: a pipeline that asks for 64 is refused,
+    /// and its dispatches did nothing.
+    #[test]
+    fn a_switch_leaves_its_own_program_out_alone() {
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for &program in super::ON_REQUEST.iter().flat_map(|(_, programs, _)| *programs).chain([&super::FOG_APPLY]) {
+            let of: Vec<_> = std::fs::read_dir(&shipped).unwrap().flatten().filter(|f| super::left_out(&f.path(), program)).collect();
+            assert_eq!(of.iter().filter(|f| f.path().extension().is_some_and(|e| e == "hlsl")).count(), 1, "{program} is one that ships");
+            assert!(of.iter().all(|f| f.file_name().to_str().unwrap().starts_with(program)));
+        }
+    }
+
+    /// A replacement left out for what the host lacks says so; one the host can run lacks nothing.
+    #[test]
+    fn what_a_replacement_lacks_is_named() {
+        for narrow in [false, true] {
+            assert!(super::missing(true, 0, false, narrow).unwrap().starts_with("ray queries"));
+            assert_eq!(super::missing(true, 32, true, narrow), None);
+            assert_eq!(super::missing(false, 32, false, narrow), None);
+        }
+        assert!(super::missing(false, 64, true, true).unwrap().starts_with("waves of 64"));
+        assert_eq!(super::missing(false, 64, true, false), None);
+    }
+
+    #[test]
+    fn a_replacement_for_waves_of_64_is_told() {
+        assert_eq!(super::wave_lanes(&asks_for(64)), 64);
+        assert_eq!(super::wave_lanes(&asks_for(32)), 32);
+        assert_eq!(super::wave_lanes(b"none"), 0);
+    }
+
+    #[test]
+    fn replacements_read_a_committed_hit_only_behind_its_test() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let (mut reads, mut found) = (0, Vec::new());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+                continue;
+            }
+            let code = uncommented(&std::fs::read_to_string(&path).unwrap());
+            reads += HIT_ONLY.iter().map(|g| code.matches(&format!(".{g}(")).count()).sum::<usize>();
+            found.extend(unguarded(&code).into_iter().map(|line| format!("{}:{line}", path.display())));
+        }
+        assert!(reads > 100, "{reads} committed-hit reads found under {}", dir.display());
+        assert!(found.is_empty(), "committed-hit reads outside a hit test:\n{}", found.join("\n"));
+    }
+
+    #[test]
+    fn a_read_before_the_hit_test_is_found() {
+        let code = "bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;\n\
+                    uint g = q.CommittedGeometryIndex(); // read on a miss too\n\
+                    /* q.CommittedPrimitiveIndex() */\n\
+                    [branch]\nif (hit)\n{\n    uint p = q.CommittedPrimitiveIndex();\n    if (p > 2u) { g = q.CommittedInstanceIndex(); }\n}\n\
+                    uint s = q.CommittedStatus();\nif (s == 1u) { g = q.CommittedTriangleFrontFace() ? 1u : 0u; }\n\
+                    if (g > 0u) { g = q.CommittedInstanceID(); }\n\
+                    uint i = hit ? q.CommittedInstanceIndex() : 0u;\n";
+        assert_eq!(unguarded(&uncommented(code)), [2, 12, 13]);
+    }
+
+    /// The ray-traced lamp shadows (07c93bfb77fecebb) keep a tile's flags in one texel from picture to
+    /// picture, and two host waves share a tile: it is read once, and stored once by thread 0 behind a
+    /// barrier that waits for both and orders the views.
+    #[test]
+    fn a_tiles_flags_are_stored_once_behind_both_halves_reads() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shaders/replace/07c93bfb77fecebb.compute.hlsl");
+        let code = uncommented(&std::fs::read_to_string(path).unwrap());
+        let lines: Vec<&str> = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        // (the texel's view is the table's dword at `_254`, written out or named)
+        let mut names = vec!["_254".to_owned()];
+        names.extend(lines.iter().filter(|l| l.starts_with("uint ") && l.contains("(_254 >>")).map(|l| l[5..].split(' ').next().unwrap().to_owned()));
+        let texel = |l: &str| l.contains("[uint2(_274, _275)]") && names.iter().any(|n| super::tests::names(l).any(|w| w == n));
+        let at: Vec<usize> = (0..lines.len()).filter(|&i| texel(lines[i])).collect();
+        let [read, store] = at[..] else { panic!("the flags' texel is used in {} lines", at.len()) };
+        assert!(lines[read].starts_with("float4 ") && lines[store].starts_with("heap_rwtex2d_float("));
+        let barrier = (read..store).rfind(|&i| lines[i].contains("BarrierWithGroupSync")).expect("a barrier");
+        assert_eq!(lines[barrier..barrier + 3], ["AllMemoryBarrierWithGroupSync();", "if (0u == ((_115 << 3u) + _110))", "{"]);
+    }
+}
