@@ -1849,8 +1849,11 @@ impl Store {
         // which a texture of another size does not fit: #889). With
         // Windows' commit left low, the lower of that and the pressure's
         // (`crate::commitmem`), until it eases.
+        let dedicated = crate::host::host().map_or(0, |host| host.caps.dedicated_memory);
+        let default_cap = small_card_kept_cap(dedicated, f.budget);
         let pressure = crate::commitmem::kept_cap_at(crate::commitmem::level());
-        if let Some(cap) = [kept_cap().or_else(|| small_card_kept_cap(f.budget)), pressure].into_iter().flatten().min() {
+        let cap = kept_cap().or(default_cap);
+        if let Some(cap) = [cap, pressure].into_iter().flatten().min() {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1864,7 +1867,8 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let floor = kept_working_set_floor(dedicated, kept_cap().or(default_cap));
+        while free < asked && can_drop_kept(self.kept_bytes, floor) {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -1890,6 +1894,29 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+
+    /// A compaction may drop a kept texture only while the store is above
+    /// its working-set floor. This leaves a small reusable mip set on 4 GiB
+    /// cards, where persistent pressure would otherwise empty the cache.
+    fn drop_kept_above(&mut self, since: u64, frame: u64, floor: u64) -> Option<u64> {
+        can_drop_kept(self.kept_bytes, floor).then(|| self.drop_kept(since, frame)).flatten()
+    }
+}
+
+const CARD_4GB_KEPT_FLOOR: u64 = 96 << 20;
+
+fn can_drop_kept(kept_bytes: u64, floor: u64) -> bool {
+    kept_bytes > floor
+}
+
+/// The kept-mip floor for compaction. Explicit zero disables it; a smaller
+/// explicit store cap also lowers the floor. Unknown and larger cards keep
+/// the old behavior.
+fn kept_working_set_floor(dedicated: u64, cap: Option<u64>) -> u64 {
+    if dedicated == 0 || dedicated >= 5 << 30 || cap == Some(0) {
+        return 0;
+    }
+    cap.map_or(CARD_4GB_KEPT_FLOOR, |cap| cap.min(CARD_4GB_KEPT_FLOOR))
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
@@ -1905,15 +1932,20 @@ fn kept_cap() -> Option<u64> {
     })
 }
 
-/// With `LARP_KEPT_MIPS_MB` unset, the store's cap on a card whose system
-/// budget is `budget`: 512 MiB at 8.5 GiB or less, none above. The heaps'
+/// With `LARP_KEPT_MIPS_MB` unset, the store's cap on a card of `dedicated`
+/// bytes with system budget `budget`: 128 MiB on 4 GiB cards; otherwise
+/// 512 MiB at 8.5 GiB or less, none above. The heaps'
 /// free space counts holes no texture fits (#889), so on 8 GB cards the store
 /// grew to the edge and pushed the title's streaming out (larp-amd 5414ec2,
 /// larp-amd-rdna1's 512 MiB at 8 GiB for the RX 5700 XT, victory-bogdy's
 /// 8 GB script; upstream larp #1256).
-fn small_card_kept_cap(budget: u64) -> Option<u64> {
+fn small_card_kept_cap(dedicated: u64, budget: u64) -> Option<u64> {
     const SMALL: u64 = 8704 << 20;
-    let cap = (budget != 0 && budget <= SMALL).then_some(512 << 20);
+    let cap = if dedicated != 0 && dedicated < 5 << 30 {
+        Some(128 << 20)
+    } else {
+        (budget != 0 && budget <= SMALL).then_some(512 << 20)
+    };
     if let Some(bytes) = cap {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1950,15 +1982,16 @@ mod keeps_shown_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{parse_kept_cap, small_card_kept_cap};
+    use super::{CARD_4GB_KEPT_FLOOR, can_drop_kept, kept_working_set_floor, parse_kept_cap, small_card_kept_cap};
 
     #[test]
-    fn small_cards_keep_at_most_512_mib_by_default() {
-        assert_eq!(small_card_kept_cap(0), None);
-        assert_eq!(small_card_kept_cap(6 << 30), Some(512 << 20));
-        assert_eq!(small_card_kept_cap(7800 << 20), Some(512 << 20));
-        assert_eq!(small_card_kept_cap(12 << 30), None);
-        assert_eq!(small_card_kept_cap(30 << 30), None);
+    fn four_gb_cards_keep_at_most_128_mib_by_default() {
+        assert_eq!(small_card_kept_cap(0, 0), None);
+        assert_eq!(small_card_kept_cap(4 << 30, 3350 << 20), Some(128 << 20));
+        assert_eq!(small_card_kept_cap(6 << 30, 6 << 30), Some(512 << 20));
+        assert_eq!(small_card_kept_cap(8 << 30, 7800 << 20), Some(512 << 20));
+        assert_eq!(small_card_kept_cap(12 << 30, 12 << 30), None);
+        assert_eq!(small_card_kept_cap(0, 30 << 30), None);
     }
 
     #[test]
@@ -1971,6 +2004,20 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn compacting_preserves_a_capped_96_mib_working_set_on_4gb_cards() {
+        assert_eq!(kept_working_set_floor(4 << 30, None), CARD_4GB_KEPT_FLOOR);
+        assert_eq!(kept_working_set_floor(4 << 30, Some(64 << 20)), 64 << 20);
+        assert_eq!(kept_working_set_floor(4 << 30, small_card_kept_cap(4 << 30, 3350 << 20)), CARD_4GB_KEPT_FLOOR);
+        assert_eq!(kept_working_set_floor(4 << 30, Some(0)), 0);
+        assert_eq!(kept_working_set_floor(5 << 30, None), 0);
+        assert_eq!(kept_working_set_floor(6 << 30, None), 0);
+        assert_eq!(kept_working_set_floor(0, None), 0);
+        assert!(can_drop_kept((96 << 20) + 1, 96 << 20));
+        assert!(!can_drop_kept(96 << 20, 96 << 20));
+        assert!(!can_drop_kept((96 << 20) - 1, 96 << 20));
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

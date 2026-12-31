@@ -739,13 +739,20 @@ impl Compactor {
 
     /// Kept textures dropped: they would be moved only to be dropped next.
     fn drop_kept(&mut self, kept: &[u64], frame: u64) {
+        let floor = crate::host::host().map_or(0, |host| {
+            let dedicated = host.caps.dedicated_memory;
+            let cap = super::kept_cap().or_else(|| {
+                super::small_card_kept_cap(host.caps.dedicated_memory, crate::cardmem::layer_budget(host.caps.local_budget))
+            });
+            super::kept_working_set_floor(dedicated, cap)
+        });
         for some in kept.chunks(64) {
             // (Dropped outside the lock.)
             let mut gone = Vec::with_capacity(some.len());
             with_mips(|m| {
                 for since in some {
                     let hosted = m.store.kept.get(since).and_then(|n| m.store.by_name.get(n)).map(|s| s.hosted.clone());
-                    if let Some(bytes) = m.store.drop_kept(*since, frame) {
+                    if let Some(bytes) = m.store.drop_kept_above(*since, frame, floor) {
                         self.since.kept += 1;
                         self.since.kept_bytes += bytes;
                         gone.extend(hosted);

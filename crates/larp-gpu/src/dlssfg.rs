@@ -213,9 +213,16 @@ pub(crate) fn named_mvfg() -> bool {
     asked() != 0 && requested_generator() == Some(Generator::Mvfg)
 }
 
+/// Hard-disable every frame-generation backend in this build (DLSS, FSR, MVFG, HelixSR).
+const DISABLE_ALL_FG: bool = true;
+const FG_DISABLED: &str = "disabled in this build";
+
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
 fn offered_by(generator: Generator) -> Result<u32, String> {
+    if DISABLE_ALL_FG {
+        return Err(FG_DISABLED.to_owned());
+    }
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
@@ -1023,11 +1030,16 @@ pub fn prepare(data: Option<&std::path::Path>) -> Vec<String> {
     crate::optiscaler::at_start();
     for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
-            .get_or_init(|| match generator {
-                Generator::Dlss => available_dlss(),
-                Generator::Fsr => available_fsr(),
-                Generator::Mvfg => available_mvfg(),
-                Generator::Helix => available_helix(),
+            .get_or_init(|| {
+                if DISABLE_ALL_FG {
+                    return Err(FG_DISABLED.to_owned());
+                }
+                match generator {
+                    Generator::Dlss => available_dlss(),
+                    Generator::Fsr => available_fsr(),
+                    Generator::Mvfg => available_mvfg(),
+                    Generator::Helix => available_helix(),
+                }
             })
             .clone();
         let name = generator.name();

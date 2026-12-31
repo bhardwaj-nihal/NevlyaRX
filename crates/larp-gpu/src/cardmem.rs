@@ -516,6 +516,8 @@ struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
+    /// The adapter's physical VRAM at the look: copy placement is tighter on 4 GiB cards.
+    dedicated: u64,
     heaps: u64,
     placed: u64,
     /// The bytes of heap growth allowed whose allocation has not returned
@@ -537,19 +539,26 @@ pub(crate) struct Placed {
 }
 
 impl Look {
-    const NONE: Look = Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0, growing: 0, count: 0 };
+    const NONE: Look = Look { frame: 0, at: None, figures: None, dedicated: 0, heaps: 0, placed: 0, growing: 0, count: 0 };
 
     /// A look that gave `figures`, with `heaps` bytes of the streamed
     /// textures' heaps: what was allowed since the last is in its use now,
     /// or will be, and is counted anew from here.
     fn sample(&mut self, figures: Option<Figures>, heaps: u64) {
+        self.sample_on_card(figures, heaps, 0);
+    }
+
+    /// [`sample`] with the adapter's dedicated memory, in bytes (0: unknown).
+    fn sample_on_card(&mut self, figures: Option<Figures>, heaps: u64, dedicated: u64) {
         (self.figures, self.heaps, self.placed) = (figures, heaps, 0);
+        self.dedicated = dedicated;
         self.count = self.count.wrapping_add(1);
     }
 
     /// Whether a copy of `bytes` may be placed on the card ([`may_place`]):
     /// the use, with what was allowed since the look and these bytes, stays
-    /// at or under four fifths of the budget; counted with the look if so.
+    /// at or under 80% of the budget, or 68% on a 4 GiB card; counted with
+    /// the look if so.
     /// With `heaps_now` (the heaps' bytes now), what the heaps grew by since
     /// the look and what they are growing by are in the sum; `None` leaves
     /// the heaps out ([`mixed`] off). With no figures, it may, and nothing
@@ -563,7 +572,7 @@ impl Look {
         };
         // (The fifth is for the targets too: those made ahead of the world are not counted twice.)
         let used = f.used.saturating_sub(crate::firsttargets::not_counted());
-        if used.checked_add(next)?.checked_add(heaps)? > f.budget / 10 * 8 {
+        if used.checked_add(next)?.checked_add(heaps)? > copy_limit(f.budget, self.dedicated) {
             return None;
         }
         self.placed = next;
@@ -609,6 +618,12 @@ impl Look {
             self.placed = self.placed.saturating_sub(p.bytes);
         }
     }
+}
+
+/// Card-copy placement ceiling: 68% on cards under 5 GiB of physical VRAM
+/// (the 4 GiB tier), and 80% on larger cards or when the adapter is unknown.
+fn copy_limit(budget: u64, dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < 5 << 30 { budget / 100 * 68 } else { budget / 10 * 8 }
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look::NONE);
@@ -775,13 +790,15 @@ fn lock_look() -> std::sync::MutexGuard<'static, Look> {
         return l;
     }
     let asked = ASKED.load(Relaxed);
-    let figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    let host = crate::host::host();
+    let dedicated = host.map_or(0, |h| h.caps.dedicated_memory);
+    let figures = host.and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
     });
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
-    l.sample(figures, heaps);
+    l.sample_on_card(figures, heaps, dedicated);
     if let Some(f) = figures {
         publish_margin(f.budget - f.target());
     }
@@ -2065,9 +2082,34 @@ mod placement_budget_tests {
     }
 
     fn look(figures: Option<Figures>) -> Look {
+        look_on_card(figures, 0)
+    }
+
+    fn look_on_card(figures: Option<Figures>, dedicated: u64) -> Look {
         let mut l = Look::NONE;
-        l.sample(figures, 0);
+        l.sample_on_card(figures, 0, dedicated);
         l
+    }
+
+    #[test]
+    fn copy_limit_is_68_percent_only_on_the_4gb_tier() {
+        const MB: u64 = 1 << 20;
+        let budget = 3350 * MB;
+        assert_eq!(copy_limit(budget, 4 << 30), budget / 100 * 68);
+        assert_eq!(copy_limit(budget, 5 << 30), budget / 10 * 8);
+        assert_eq!(copy_limit(budget, 6 << 30), budget / 10 * 8);
+        assert_eq!(copy_limit(budget, 0), budget / 10 * 8);
+    }
+
+    #[test]
+    fn a_4gb_look_enforces_its_lower_copy_limit() {
+        let mut l = look_on_card(Some(figures(600, 1000)), 4 << 30);
+        assert!(l.admit(80, Some(0)).is_some());
+        assert!(l.admit(1, Some(0)).is_none());
+
+        let mut larger = look_on_card(Some(figures(600, 1000)), 6 << 30);
+        assert!(larger.admit(200, Some(0)).is_some());
+        assert!(larger.admit(1, Some(0)).is_none());
     }
 
     #[test]
