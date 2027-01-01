@@ -213,14 +213,27 @@ pub(crate) fn named_mvfg() -> bool {
     asked() != 0 && requested_generator() == Some(Generator::Mvfg)
 }
 
-/// Hard-disable every frame-generation backend in this build (DLSS, FSR, MVFG, HelixSR).
-const DISABLE_ALL_FG: bool = true;
-const FG_DISABLED: &str = "disabled in this build";
+/// Runtime frame-generation gate (`LARP_FG`, default off for 4 GB RX 5500M stability).
+/// Accepted values: unset/`0`/`off` (all disabled), `fsr`, `mvfg`, `1`/`on`/`all`.
+const FG_DISABLED: &str = "disabled (set LARP_FG=fsr|mvfg|1 to enable)";
+
+fn fg_allowed(generator: Generator) -> bool {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| {
+        std::env::var("LARP_FG").unwrap_or_default().trim().to_ascii_lowercase()
+    });
+    match mode.as_str() {
+        "fsr" => generator == Generator::Fsr,
+        "mvfg" => generator == Generator::Mvfg,
+        "1" | "on" | "all" => true,
+        _ => false,
+    }
+}
 
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
 fn offered_by(generator: Generator) -> Result<u32, String> {
-    if DISABLE_ALL_FG {
+    if !fg_allowed(generator) {
         return Err(FG_DISABLED.to_owned());
     }
     if let Some(why) = GAVE_UP[generator.index()].get() {
@@ -1031,7 +1044,7 @@ pub fn prepare(data: Option<&std::path::Path>) -> Vec<String> {
     for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
             .get_or_init(|| {
-                if DISABLE_ALL_FG {
+                if !fg_allowed(generator) {
                     return Err(FG_DISABLED.to_owned());
                 }
                 match generator {

@@ -22,16 +22,20 @@ if not exist "%GAME%" (
     exit /b 1
 )
 
-rem Clear launcher / unused upscaler / frame-gen env overrides
-set "LARP_FSR_PATH="
+rem Clear launcher / unused upscaler / FG env overrides
 set "LARP_DLSS_PATH="
 set "LARP_NGX_CORE="
 set "LARP_XESS_FG="
 set "LARP_PIPELINE_HOLD="
 set "LARP_DISCORD="
 
-rem Verified RX 5500M 4 GB direct-launch profile (XeSS Quality 720p -> 1080p, no FG)
+rem Verified NevlyaRX RX 5500M 4 GB direct-launch profile (XeSS Quality 720p -> 1080p, FSR 3.1.6 2x FG)
+set "LARP_DISPLAY_MODE=borderless"
+set "LARP_NO_TEARING=1"
+set "LARP_TEARING=0"
 set "LARP_XESS_PATH=%BIN%\xess"
+set "LARP_FSR_PATH=%BIN%\fsr"
+if not defined LARP_FG set "LARP_FG=fsr"
 set "LARP_SHADER_REPLACE=%REPO%\target\shader-replace"
 set "LARP_KEPT_MIPS_MB=512"
 set "LARP_POOL_TELL_LOADS=0"
